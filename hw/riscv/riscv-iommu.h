@@ -99,6 +99,11 @@ void riscv_iommu_pci_setup_iommu(RISCVIOMMUState *iommu, PCIBus *bus,
 void riscv_iommu_set_cap_igs(RISCVIOMMUState *s, riscv_iommu_igs_mode mode);
 void riscv_iommu_reset(RISCVIOMMUState *s);
 void riscv_iommu_notify(RISCVIOMMUState *s, int vec_type);
+void riscv_iommu_issue_page_request(IOMMUMemoryRegion *iommu_mr,
+                                    uint32_t pasid, bool pasid_valid,
+                                    uint64_t iova, IOMMUAccessFlags perm,
+                                    bool exec, bool priv,
+                                    uint16_t prgi, bool last);
 
 typedef struct RISCVIOMMUContext RISCVIOMMUContext;
 /* Device translation context state. */
@@ -112,6 +117,8 @@ struct RISCVIOMMUContext {
     uint64_t msi_addr_mask;     /* MSI filtering - address mask */
     uint64_t msi_addr_pattern;  /* MSI filtering - address pattern */
     uint64_t msiptp;            /* MSI redirection page table pointer */
+    bool exec_req;              /* PASID execute-access: check PTE X at S-stage leaf */
+    bool priv_req;              /* PASID privileged-access: check PTE U at S-stage leaf */
 };
 
 /* private helpers */

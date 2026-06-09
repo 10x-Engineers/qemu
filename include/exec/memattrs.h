@@ -50,9 +50,14 @@ typedef struct MemTxAttrs {
     unsigned int requester_id:16;
 
     /*
-     * PID (PCI PASID) support: Limited to 8 bits process identifier.
+     * PID (PCI PASID): 20-bit process identifier.  Spans both 32-bit
+     * storage words together with exec_req and priv_req below.
      */
-    unsigned int pid:8;
+    unsigned int pid:20;
+    /* PASID execute-access: requester wants instruction-fetch semantics */
+    unsigned int exec_req:1;
+    /* PASID privileged-access: requester operates in supervisor mode */
+    unsigned int priv_req:1;
 
     /* PCI - IOMMU operations, see PCIAddressType */
     unsigned int address_type:1;
@@ -64,10 +69,8 @@ typedef struct MemTxAttrs {
      * "didn't specify" if necessary. "debug" can be set alongside
      * "unspecified".
      */
-    bool unspecified;
-
-    uint8_t _reserved1;
-    uint16_t _reserved2;
+    unsigned int unspecified:1;
+    /* 46 bits total → 2 × unsigned int storage words = 8 bytes */
 } MemTxAttrs;
 
 QEMU_BUILD_BUG_ON(sizeof(MemTxAttrs) > 8);
@@ -77,7 +80,7 @@ QEMU_BUILD_BUG_ON(sizeof(MemTxAttrs) > 8);
  * (so that we can distinguish "all attributes deliberately clear"
  * from "didn't specify" if necessary).
  */
-#define MEMTXATTRS_UNSPECIFIED ((MemTxAttrs) { .unspecified = true })
+#define MEMTXATTRS_UNSPECIFIED ((MemTxAttrs) { .unspecified = 1 })
 
 /* New-style MMIO accessors can indicate that the transaction failed.
  * A zero (MEMTX_OK) response means success; anything else is a failure

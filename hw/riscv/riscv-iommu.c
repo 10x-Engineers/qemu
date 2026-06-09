@@ -34,8 +34,135 @@
 #include "riscv-iommu-bits.h"
 #include "riscv-iommu-hpm.h"
 #include "trace.h"
+#include "qemu/log.h"
 
 #define LIMIT_CACHE_CTX               (1U << 7)
+
+/* iommu_idx bit layout: 20-bit PASID in [19:0], access flags in [21:20].
+ * These bits are internal to this file — never stored in process_id. */
+#define IOMMU_IDX_PASID_MASK  GENMASK_ULL(19, 0)
+#define IOMMU_IDX_EXEC_BIT    (1U << 20)
+#define IOMMU_IDX_PRIV_BIT    (1U << 21)
+#define IOMMU_IDX_ADDR_TYPE_BIT (1U << 22) /* 1 = translated request (PCIe AT=10b) */
+
+/* ── Structured IOMMU debug log ─────────────────────────────────────
+ * Enabled by -D qemu.log.  Every translation request is wrapped with
+ * a numbered banner so individual requests are trivially grep-able.
+ * ─────────────────────────────────────────────────────────────────── */
+
+#define IOMMU_LOG(fmt, ...) \
+    do { if (unlikely(qemu_log_enabled())) \
+             qemu_log(fmt, ##__VA_ARGS__); } while (0)
+
+#define IOMMU_LOG_SEP \
+    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+
+#define IOMMU_LOG_THIN \
+    "────────────────────────────────────────────────────────────────\n"
+
+static uint64_t iommu_log_seq;   /* monotonic transaction counter */
+
+/* Decode SV mode integer → human string. */
+static const char *iommu_sv_mode(uint64_t mode, bool g_stage)
+{
+    switch (mode) {
+    case 0:  return "BARE";
+    case 1:  return g_stage ? "SV32x4" : "SV32";
+    case 8:  return g_stage ? "SV39x4" : "SV39";
+    case 9:  return g_stage ? "SV48x4" : "SV48";
+    case 10: return g_stage ? "SV57x4" : "SV57";
+    default: return "?";
+    }
+}
+
+/* Decode fault cause number → short string. */
+static const char *iommu_cause_name(uint32_t cause)
+{
+    switch (cause) {
+    case RISCV_IOMMU_FQ_CAUSE_DMA_DISABLED:      return "DMA_DISABLED";
+    case RISCV_IOMMU_FQ_CAUSE_DDT_LOAD_FAULT:    return "DDT_LOAD_FAULT";
+    case RISCV_IOMMU_FQ_CAUSE_DDT_INVALID:        return "DDT_INVALID";
+    case RISCV_IOMMU_FQ_CAUSE_DDT_MISCONFIGURED:  return "DDT_MISCONFIGURED";
+    case RISCV_IOMMU_FQ_CAUSE_TTYPE_BLOCKED:      return "TTYPE_BLOCKED";
+    case RISCV_IOMMU_FQ_CAUSE_MSI_LOAD_FAULT:     return "MSI_LOAD_FAULT";
+    case RISCV_IOMMU_FQ_CAUSE_MSI_INVALID:        return "MSI_INVALID";
+    case RISCV_IOMMU_FQ_CAUSE_MSI_MISCONFIGURED:  return "MSI_MISCONFIGURED";
+    case RISCV_IOMMU_FQ_CAUSE_MRIF_FAULT:         return "MRIF_FAULT";
+    case RISCV_IOMMU_FQ_CAUSE_PDT_LOAD_FAULT:     return "PDT_LOAD_FAULT";
+    case RISCV_IOMMU_FQ_CAUSE_PDT_INVALID:        return "PDT_INVALID";
+    case RISCV_IOMMU_FQ_CAUSE_PDT_MISCONFIGURED:  return "PDT_MISCONFIGURED";
+    case RISCV_IOMMU_FQ_CAUSE_DDT_CORRUPTED:      return "DDT_CORRUPTED";
+    case RISCV_IOMMU_FQ_CAUSE_PDT_CORRUPTED:      return "PDT_CORRUPTED";
+    case RISCV_IOMMU_FQ_CAUSE_MSI_PT_CORRUPTED:   return "MSI_PT_CORRUPTED";
+    case RISCV_IOMMU_FQ_CAUSE_INTERNAL_DP_ERROR:  return "INTERNAL_DP_ERROR";
+    case RISCV_IOMMU_FQ_CAUSE_MSI_WR_FAULT:       return "MSI_WR_FAULT";
+    case RISCV_IOMMU_FQ_CAUSE_RD_FAULT:           return "LOAD_ACCESS_FAULT";
+    case RISCV_IOMMU_FQ_CAUSE_WR_FAULT:           return "STORE_ACCESS_FAULT";
+    case RISCV_IOMMU_FQ_CAUSE_RD_FAULT_S:         return "LOAD_PF_S";
+    case RISCV_IOMMU_FQ_CAUSE_WR_FAULT_S:         return "STORE_PF_S";
+    case RISCV_IOMMU_FQ_CAUSE_RD_FAULT_VS:        return "LOAD_PF_VS";
+    case RISCV_IOMMU_FQ_CAUSE_WR_FAULT_VS:        return "STORE_PF_VS";
+    default:                                       return "UNKNOWN";
+    }
+}
+
+/* Decode transaction type → short string. */
+static const char *iommu_ttype_name(uint32_t ttype)
+{
+    switch (ttype) {
+    case RISCV_IOMMU_FQ_TTYPE_UADDR_INST_FETCH: return "UADDR_FETCH";
+    case RISCV_IOMMU_FQ_TTYPE_UADDR_RD:         return "UADDR_RD";
+    case RISCV_IOMMU_FQ_TTYPE_UADDR_WR:         return "UADDR_WR";
+    case RISCV_IOMMU_FQ_TTYPE_PCIE_ATS_REQ:     return "PCIE_ATS_REQ";
+    default:                                      return "UNKNOWN";
+    }
+}
+
+/*
+ * Format PTE flags as [V R W X U G A D].
+ * buf must be at least 20 bytes.
+ */
+static char *iommu_pte_flags(uint64_t pte, char *buf)
+{
+    snprintf(buf, 20, "[%c %c %c %c %c %c %c %c]",
+        (pte & PTE_V) ? 'V' : '-',
+        (pte & PTE_R) ? 'R' : '-',
+        (pte & PTE_W) ? 'W' : '-',
+        (pte & PTE_X) ? 'X' : '-',
+        (pte & PTE_U) ? 'U' : '-',
+        (pte & PTE_G) ? 'G' : '-',
+        (pte & PTE_A) ? 'A' : '-',
+        (pte & PTE_D) ? 'D' : '-');
+    return buf;
+}
+
+/* Format DDTE / PDTE valid flag. buf must be >= 5 bytes. */
+static char *iommu_dir_flags(uint64_t de, uint64_t valid_bit, char *buf)
+{
+    snprintf(buf, 5, "[%c]", (de & valid_bit) ? 'V' : '-');
+    return buf;
+}
+
+/* Format IOMMUAccessFlags as "R ", " W", "RW", "--". */
+static const char *iommu_perm_str(IOMMUAccessFlags perm)
+{
+    if ((perm & IOMMU_RW) == IOMMU_RW) { return "RW"; }
+    if (perm & IOMMU_RO)               { return "R "; }
+    if (perm & IOMMU_WO)               { return " W"; }
+    return "--";
+}
+
+/* tag values: 0=BY 1=SS 2=VG 3=VN (matches RISCVIOMMUTransTag order) */
+static const char *iommu_transtag_str(unsigned tag)
+{
+    switch (tag) {
+    case 0: return "BY";
+    case 1: return "SS";
+    case 2: return "VG";
+    case 3: return "VN";
+    default: return "??";
+    }
+}
 #define LIMIT_CACHE_IOT               (1U << 20)
 
 /* Physical page number coversions */
@@ -180,6 +307,44 @@ static void riscv_iommu_pri(RISCVIOMMUState *s,
     }
 }
 
+void riscv_iommu_issue_page_request(IOMMUMemoryRegion *iommu_mr,
+                                    uint32_t pasid, bool pasid_valid,
+                                    uint64_t iova, IOMMUAccessFlags perm,
+                                    bool exec, bool priv,
+                                    uint16_t prgi, bool last)
+{
+    RISCVIOMMUSpace *as = container_of(iommu_mr, RISCVIOMMUSpace, iova_mr);
+    RISCVIOMMUState *s = as->iommu;
+    struct riscv_iommu_pq_record pr = {0};
+
+    pr.hdr = set_field(pr.hdr, RISCV_IOMMU_PREQ_HDR_DID, as->devid);
+    if (pasid_valid) {
+        pr.hdr |= RISCV_IOMMU_PREQ_HDR_PV;
+        pr.hdr = set_field(pr.hdr, RISCV_IOMMU_PREQ_HDR_PID, pasid);
+    }
+    if (priv) {
+        pr.hdr |= RISCV_IOMMU_PREQ_HDR_PRIV;
+    }
+    if (exec) {
+        pr.hdr |= RISCV_IOMMU_PREQ_HDR_EXEC;
+    }
+
+    pr.payload = iova & TARGET_PAGE_MASK; /* page address → UADDR field [63:12] */
+    if (perm & IOMMU_RO) {
+        pr.payload |= RISCV_IOMMU_PREQ_PAYLOAD_R;
+    }
+    if (perm & IOMMU_WO) {
+        pr.payload |= RISCV_IOMMU_PREQ_PAYLOAD_W;
+    }
+    if (last) {
+        pr.payload |= RISCV_IOMMU_PREQ_PAYLOAD_L;
+    }
+    pr.payload = set_field(pr.payload, RISCV_IOMMU_PREQ_PRG_INDEX, prgi);
+
+    trace_riscv_iommu_dev_page_request(s->parent_obj.id, as->devid, iova);
+    riscv_iommu_pri(s, &pr);
+}
+
 /*
  * Discards all bits from 'val' whose matching bits in the same
  * positions in the mask 'ext' are zeros, and packs the remaining
@@ -275,6 +440,13 @@ static int riscv_iommu_spa_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx,
     en_s = satp != RISCV_IOMMU_DC_FSC_MODE_BARE;
     en_g = gatp != RISCV_IOMMU_DC_IOHGATP_MODE_BARE;
 
+    trace_riscv_iommu_spa_fetch_start(iotlb->iova, en_s, en_g);
+    IOMMU_LOG("[WALK ] iova=0x%016"PRIx64"  en_vs=%d  en_g=%d"
+              "  vs-mode=%s  g-mode=%s\n",
+              iotlb->iova, en_s, en_g,
+              iommu_sv_mode(satp, false),
+              iommu_sv_mode(gatp, true));
+
     /*
      * Early check for MSI address match when IOVA == GPA.
      * Note that the (!en_s) condition means that the MSI
@@ -296,6 +468,9 @@ static int riscv_iommu_spa_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx,
 
     /* Exit early for pass-through mode. */
     if (!(en_s || en_g)) {
+        trace_riscv_iommu_spa_fetch_passthrough(iotlb->iova);
+        IOMMU_LOG("[WALK ] pass-through  iova=0x%016"PRIx64" → spa=0x%016"PRIx64"\n",
+                  iotlb->iova, iotlb->iova);
         iotlb->translated_addr = iotlb->iova;
         iotlb->addr_mask = ~TARGET_PAGE_MASK;
         /* Allow R/W in pass-through mode */
@@ -377,13 +552,39 @@ static int riscv_iommu_spa_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx,
     base = en_g ? gatp : satp;
     pass = en_g ? G_STAGE : S_STAGE;
 
+    /* Emit the stage header once per stage entry. */
+    int _prev_pass = -1;
+
     do {
+        /* Stage-entry header whenever pass changes. */
+        if (pass != _prev_pass) {
+            if (pass == S_STAGE) {
+                IOMMU_LOG("[VS   ] %s  root=0x%016"PRIx64
+                          "  levels=%u  iova=0x%016"PRIx64"\n",
+                          iommu_sv_mode(
+                              get_field(ctx->satp, RISCV_IOMMU_ATP_MODE_FIELD),
+                              false),
+                          base, sc[S_STAGE].levels, addr);
+            } else {
+                IOMMU_LOG("[G    ] %s  root=0x%016"PRIx64
+                          "  levels=%u  addr=0x%016"PRIx64"\n",
+                          iommu_sv_mode(
+                              get_field(ctx->gatp, RISCV_IOMMU_ATP_MODE_FIELD),
+                              true),
+                          base, sc[G_STAGE].levels, addr);
+            }
+            _prev_pass = pass;
+        }
+
         const unsigned widened = (pass && !sc[pass].step) ? 2 : 0;
         const unsigned va_bits = widened + sc[pass].ptidxbits;
         const unsigned va_skip = TARGET_PAGE_BITS + sc[pass].ptidxbits *
                                  (sc[pass].levels - 1 - sc[pass].step);
         const unsigned idx = (addr >> va_skip) & ((1 << va_bits) - 1);
         const dma_addr_t pte_addr = base + idx * sc[pass].ptesize;
+        trace_riscv_iommu_spa_fetch_walk(pass ? "G-stage" : "S-stage",
+                                         sc[pass].levels - sc[pass].step,
+                                         addr, pte_addr);
         const bool ade =
             ctx->tc & (pass ? RISCV_IOMMU_DC_TC_GADE : RISCV_IOMMU_DC_TC_SADE);
 
@@ -399,12 +600,16 @@ static int riscv_iommu_spa_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx,
                 masked_msbs = (addr >> (va_len - 1)) & mask;
 
                 if (masked_msbs != 0 && masked_msbs != mask) {
+                    trace_riscv_iommu_spa_fetch_addr_fault("S-stage", addr,
+                                                           va_len);
                     return (iotlb->perm & IOMMU_WO) ?
                                 RISCV_IOMMU_FQ_CAUSE_WR_FAULT_S :
                                 RISCV_IOMMU_FQ_CAUSE_RD_FAULT_S;
                 }
             } else {
                 if ((addr & va_mask) != addr) {
+                    trace_riscv_iommu_spa_fetch_addr_fault(
+                        pass ? "G-stage" : "S-stage", addr, va_len);
                     return (iotlb->perm & IOMMU_WO) ?
                                 RISCV_IOMMU_FQ_CAUSE_WR_FAULT_VS :
                                 RISCV_IOMMU_FQ_CAUSE_RD_FAULT_VS;
@@ -436,39 +641,138 @@ static int riscv_iommu_spa_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx,
 
         sc[pass].step++;
         hwaddr ppn = pte >> PTE_PPN_SHIFT;
+        const unsigned cur_level = sc[pass].step - 1;
+        const char * const cur_stage = pass ? "G-stage" : "S-stage";
+
+        trace_riscv_iommu_spa_fetch_pte(cur_stage, cur_level, pte_addr, pte);
+
+        /* Helpers shared across all branches below. */
+        char _ptef[20];
+        iommu_pte_flags(pte, _ptef);
+        const unsigned _pt_lvl = sc[pass].levels - cur_level;
 
         if (!(pte & PTE_V)) {
+            IOMMU_LOG("[PT   ] L%u FAULT    vpn=0x%x"
+                      "  pte@0x%016"PRIx64"  pte=0x%016"PRIx64
+                      "  %s  reason=PTE.V=0\n",
+                      _pt_lvl, idx, (uint64_t)pte_addr, pte, _ptef);
+            trace_riscv_iommu_spa_fetch_pte_fault(cur_stage, cur_level, pte,
+                                                  "PTE.V=0 (invalid)");
             break;                /* Invalid PTE */
         } else if (!(pte & (PTE_R | PTE_W | PTE_X))) {
+            IOMMU_LOG("[PT   ] L%u non-leaf  vpn=0x%x"
+                      "  pte@0x%016"PRIx64"  pte=0x%016"PRIx64
+                      "  %s  ppn=0x%"PRIx64"\n",
+                      _pt_lvl, idx, (uint64_t)pte_addr, pte, _ptef, ppn);
+            trace_riscv_iommu_spa_fetch_pte_nonleaf(cur_stage, cur_level, pte,
+                                                    PPN_PHYS(ppn));
             base = PPN_PHYS(ppn); /* Inner PTE, continue walking */
         } else if ((pte & (PTE_R | PTE_W | PTE_X)) == PTE_W) {
+            IOMMU_LOG("[PT   ] L%u FAULT    vpn=0x%x"
+                      "  pte@0x%016"PRIx64"  pte=0x%016"PRIx64
+                      "  %s  reason=reserved:W-only\n",
+                      _pt_lvl, idx, (uint64_t)pte_addr, pte, _ptef);
+            trace_riscv_iommu_spa_fetch_pte_fault(cur_stage, cur_level, pte,
+                                                  "reserved: W-only");
             break;                /* Reserved leaf PTE flags: PTE_W */
         } else if ((pte & (PTE_R | PTE_W | PTE_X)) == (PTE_W | PTE_X)) {
+            IOMMU_LOG("[PT   ] L%u FAULT    vpn=0x%x"
+                      "  pte@0x%016"PRIx64"  pte=0x%016"PRIx64
+                      "  %s  reason=reserved:W+X\n",
+                      _pt_lvl, idx, (uint64_t)pte_addr, pte, _ptef);
+            trace_riscv_iommu_spa_fetch_pte_fault(cur_stage, cur_level, pte,
+                                                  "reserved: W+X");
             break;                /* Reserved leaf PTE flags: PTE_W + PTE_X */
         } else if (ppn & ((1ULL << (va_skip - TARGET_PAGE_BITS)) - 1)) {
+            IOMMU_LOG("[PT   ] L%u FAULT    vpn=0x%x"
+                      "  pte@0x%016"PRIx64"  pte=0x%016"PRIx64
+                      "  %s  reason=misaligned-superpage-PPN\n",
+                      _pt_lvl, idx, (uint64_t)pte_addr, pte, _ptef);
+            trace_riscv_iommu_spa_fetch_pte_fault(cur_stage, cur_level, pte,
+                                                  "misaligned superpage PPN");
             break;                /* Misaligned PPN */
         } else if ((iotlb->perm & IOMMU_RO) && !(pte & PTE_R)) {
+            IOMMU_LOG("[PT   ] L%u FAULT    vpn=0x%x"
+                      "  pte@0x%016"PRIx64"  pte=0x%016"PRIx64
+                      "  %s  reason=PTE.R=0\n",
+                      _pt_lvl, idx, (uint64_t)pte_addr, pte, _ptef);
+            trace_riscv_iommu_spa_fetch_pte_fault(cur_stage, cur_level, pte,
+                                                  "PTE.R=0 (read denied)");
             break;                /* Read access check failed */
         } else if ((iotlb->perm & IOMMU_WO) && !(pte & PTE_W)) {
+            IOMMU_LOG("[PT   ] L%u FAULT    vpn=0x%x"
+                      "  pte@0x%016"PRIx64"  pte=0x%016"PRIx64
+                      "  %s  reason=PTE.W=0\n",
+                      _pt_lvl, idx, (uint64_t)pte_addr, pte, _ptef);
+            trace_riscv_iommu_spa_fetch_pte_fault(cur_stage, cur_level, pte,
+                                                  "PTE.W=0 (write denied)");
             break;                /* Write access check failed */
         } else if ((iotlb->perm & IOMMU_RO) && !ade && !(pte & PTE_A)) {
+            IOMMU_LOG("[PT   ] L%u FAULT    vpn=0x%x"
+                      "  pte@0x%016"PRIx64"  pte=0x%016"PRIx64
+                      "  %s  reason=PTE.A=0\n",
+                      _pt_lvl, idx, (uint64_t)pte_addr, pte, _ptef);
+            trace_riscv_iommu_spa_fetch_pte_fault(cur_stage, cur_level, pte,
+                                                  "PTE.A=0 (access bit clear)");
             break;                /* Access bit not set */
         } else if ((iotlb->perm & IOMMU_WO) && !ade && !(pte & PTE_D)) {
+            IOMMU_LOG("[PT   ] L%u FAULT    vpn=0x%x"
+                      "  pte@0x%016"PRIx64"  pte=0x%016"PRIx64
+                      "  %s  reason=PTE.D=0\n",
+                      _pt_lvl, idx, (uint64_t)pte_addr, pte, _ptef);
+            trace_riscv_iommu_spa_fetch_pte_fault(cur_stage, cur_level, pte,
+                                                  "PTE.D=0 (dirty bit clear)");
             break;                /* Dirty bit not set */
+        } else if (pass == S_STAGE && ctx->exec_req && !(pte & PTE_X)) {
+            IOMMU_LOG("[PT   ] L%u FAULT    vpn=0x%x"
+                      "  pte@0x%016"PRIx64"  pte=0x%016"PRIx64
+                      "  %s  reason=PTE.X=0 (execute denied)\n",
+                      _pt_lvl, idx, (uint64_t)pte_addr, pte, _ptef);
+            trace_riscv_iommu_spa_fetch_pte_fault(cur_stage, cur_level, pte,
+                                                  "PTE.X=0 (execute denied)");
+            break;                /* Execute access check failed */
+        } else if (pass == S_STAGE && ctx->process_id != RISCV_IOMMU_NOPROCID
+                   && !ctx->priv_req && !(pte & PTE_U)) {
+            IOMMU_LOG("[PT   ] L%u FAULT    vpn=0x%x"
+                      "  pte@0x%016"PRIx64"  pte=0x%016"PRIx64
+                      "  %s  reason=PTE.U=0 (user PASID, supervisor page)\n",
+                      _pt_lvl, idx, (uint64_t)pte_addr, pte, _ptef);
+            trace_riscv_iommu_spa_fetch_pte_fault(cur_stage, cur_level, pte,
+                                                  "PTE.U=0 (user PASID denied)");
+            break;                /* User-mode PASID requires PTE.U=1 */
+        } else if (pass == S_STAGE && ctx->process_id != RISCV_IOMMU_NOPROCID
+                   && ctx->priv_req && (pte & PTE_U)) {
+            IOMMU_LOG("[PT   ] L%u FAULT    vpn=0x%x"
+                      "  pte@0x%016"PRIx64"  pte=0x%016"PRIx64
+                      "  %s  reason=PTE.U=1 (supervisor PASID, user page)\n",
+                      _pt_lvl, idx, (uint64_t)pte_addr, pte, _ptef);
+            trace_riscv_iommu_spa_fetch_pte_fault(cur_stage, cur_level, pte,
+                                                  "PTE.U=1 (supervisor PASID denied)");
+            break;                /* Supervisor-mode PASID requires PTE.U=0 */
         } else {
             /* Leaf PTE, translation completed. */
             sc[pass].step = sc[pass].levels;
             base = PPN_PHYS(ppn) | (addr & ((1ULL << va_skip) - 1));
+            IOMMU_LOG("[PT   ] L%u LEAF     vpn=0x%x"
+                      "  pte@0x%016"PRIx64"  pte=0x%016"PRIx64
+                      "  %s  ppn(gpa)=0x%"PRIx64"\n",
+                      _pt_lvl, idx, (uint64_t)pte_addr, pte, _ptef, ppn);
             /* Update address mask based on smallest translation granularity */
             iotlb->addr_mask &= (1ULL << va_skip) - 1;
             /* Continue with S-Stage translation? */
             if (pass && sc[0].step != sc[0].levels) {
+                trace_riscv_iommu_spa_fetch_pte_leaf(cur_stage, cur_level,
+                                                     pte, base);
+                IOMMU_LOG("[G    ] └─ table-GPA=0x%016"PRIx64
+                          " → table-SPA=0x%016"PRIx64"\n", addr, base);
                 pass = S_STAGE;
                 addr = iotlb->iova;
                 continue;
             }
             /* Translation phase completed (GPA or SPA) */
             iotlb->translated_addr = base;
+            trace_riscv_iommu_spa_fetch_pte_leaf(cur_stage, cur_level,
+                                                 pte, iotlb->translated_addr);
             iotlb->perm = (pte & PTE_W) ? ((pte & PTE_R) ? IOMMU_RW : IOMMU_WO)
                                                          : IOMMU_RO;
 
@@ -483,6 +787,8 @@ static int riscv_iommu_spa_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx,
 
             /* Continue with G-Stage translation? */
             if (!pass && en_g) {
+                IOMMU_LOG("[VS   ] └─ iova=0x%016"PRIx64
+                          " → GPA=0x%016"PRIx64"\n", iotlb->iova, base);
                 pass = G_STAGE;
                 addr = base;
                 base = gatp;
@@ -490,6 +796,9 @@ static int riscv_iommu_spa_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx,
                 continue;
             }
 
+            IOMMU_LOG("[%s] └─ 0x%016"PRIx64" → SPA=0x%016"PRIx64"\n",
+                      pass ? "G    " : "VS   ",
+                      pass ? addr : iotlb->iova, iotlb->translated_addr);
             return 0;
         }
 
@@ -499,6 +808,8 @@ static int riscv_iommu_spa_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx,
 
         /* Continue with G-Stage translation? */
         if (!pass && en_g) {
+            IOMMU_LOG("[VS   ] ↗ next-table GPA=0x%016"PRIx64
+                      " → G-stage\n", base);
             pass = G_STAGE;
             addr = base;
             base = gatp;
@@ -549,6 +860,18 @@ static void riscv_iommu_report_fault(RISCVIOMMUState *s,
     ev.iotval = iotval;
     ev.iotval2 = iotval2;
 
+    trace_riscv_iommu_report_fault(ctx->devid, ctx->process_id,
+                                   cause, fault_type, iotval, iotval2);
+    IOMMU_LOG("[FAULT] dev=%04x:%02x.%x pid=0x%x  cause=%u (%s)"
+              "  ttype=%u (%s)"
+              "  iotval=0x%016"PRIx64"  iotval2=0x%016"PRIx64"\n",
+              (ctx->devid >> 8) & 0xffff,
+              (ctx->devid >> 3) & 0x1f,
+              ctx->devid & 0x7,
+              ctx->process_id,
+              cause, iommu_cause_name(cause),
+              fault_type, iommu_ttype_name(fault_type),
+              iotval, iotval2);
     riscv_iommu_fault(s, &ev);
 }
 
@@ -614,6 +937,9 @@ static MemTxResult riscv_iommu_msi_write(RISCVIOMMUState *s,
         trace_riscv_iommu_msi(s->parent_obj.id, PCI_BUS_NUM(ctx->devid),
                               PCI_SLOT(ctx->devid), PCI_FUNC(ctx->devid),
                               gpa, addr);
+        IOMMU_LOG("[MSI  ] BASIC  gpa=0x%016"PRIx64" → addr=0x%016"PRIx64
+                  "  pte=0x%016"PRIx64"  data=0x%"PRIx64"\n",
+                  gpa, addr, pte[0], data);
 
         res = dma_memory_write(s->target_as, addr, &data, size, attrs);
         if (res != MEMTX_OK) {
@@ -651,6 +977,9 @@ static MemTxResult riscv_iommu_msi_write(RISCVIOMMUState *s,
     trace_riscv_iommu_msi(s->parent_obj.id, PCI_BUS_NUM(ctx->devid),
                           PCI_SLOT(ctx->devid), PCI_FUNC(ctx->devid),
                           gpa, addr);
+    IOMMU_LOG("[MSI  ] MRIF  gpa=0x%016"PRIx64" → pending-bit-addr=0x%016"PRIx64
+              "  intid=0x%"PRIx64"  pte=0x%016"PRIx64"\n",
+              gpa, addr, data, pte[0]);
 
     /* MRIF pending bit mask */
     data = 1ULL << (data & 0x03f);
@@ -1077,6 +1406,20 @@ static int riscv_iommu_ctx_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx)
         return RISCV_IOMMU_FQ_CAUSE_TTYPE_BLOCKED;
     }
 
+    trace_riscv_iommu_ddt_walk_start(ctx->devid, mode);
+    {
+        static const char * const mode_names[] = {
+            "OFF", "BARE", "1LVL", "2LVL", "3LVL"
+        };
+        IOMMU_LOG("[DDT  ] mode=%-4s  ddtp=0x%016"PRIx64
+                  "  dev=%02x:%02x.%x  fmt=%s\n",
+                  (mode < ARRAY_SIZE(mode_names)) ? mode_names[mode] : "?",
+                  addr,
+                  PCI_BUS_NUM(ctx->devid), PCI_SLOT(ctx->devid),
+                  PCI_FUNC(ctx->devid),
+                  dc_fmt ? "base(32B)" : "extended(64B)");
+    }
+
     /* Device directory tree walk */
     for (; depth-- > 0; ) {
         riscv_iommu_hpm_incr_ctr(s, ctx, RISCV_IOMMU_HPMEVENT_DD_WALK);
@@ -1096,6 +1439,16 @@ static int riscv_iommu_ctx_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx)
             return RISCV_IOMMU_FQ_CAUSE_DDT_LOAD_FAULT;
         }
         le64_to_cpus(&de);
+        trace_riscv_iommu_ddt_walk_level(depth, addr, de);
+        {
+            char fl[5];
+            IOMMU_LOG("[DDT  ]   non-leaf  depth=%d"
+                      "  ddte@0x%016"PRIx64"  ddte=0x%016"PRIx64
+                      "  %s  next=0x%016"PRIx64"\n",
+                      depth, addr, de,
+                      iommu_dir_flags(de, RISCV_IOMMU_DDTE_VALID, fl),
+                      (uint64_t)PPN_PHYS(get_field(de, RISCV_IOMMU_DDTE_PPN)));
+        }
         if (!(de & RISCV_IOMMU_DDTE_VALID)) {
             /* invalid directory entry */
             return RISCV_IOMMU_FQ_CAUSE_DDT_INVALID;
@@ -1126,6 +1479,29 @@ static int riscv_iommu_ctx_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx)
     ctx->msiptp = le64_to_cpu(dc.msiptp);
     ctx->msi_addr_mask = le64_to_cpu(dc.msi_addr_mask);
     ctx->msi_addr_pattern = le64_to_cpu(dc.msi_addr_pattern);
+
+    trace_riscv_iommu_ddt_walk_dc(ctx->devid, ctx->tc, ctx->gatp,
+                                  ctx->satp, ctx->ta);
+    IOMMU_LOG("[DDT  ]   DC  @0x%016"PRIx64"\n"
+              "[DDT  ]       tc      =0x%016"PRIx64"\n"
+              "[DDT  ]       gatp    =0x%016"PRIx64"  (%s)\n"
+              "[DDT  ]       satp    =0x%016"PRIx64"  (%s)\n"
+              "[DDT  ]       ta      =0x%016"PRIx64"\n"
+              "[DDT  ]       msiptp  =0x%016"PRIx64"\n"
+              "[DDT  ]       msi_mask=0x%016"PRIx64"\n"
+              "[DDT  ]       msi_pat =0x%016"PRIx64"\n"
+              "[DDT  ]       valid=%d\n",
+              addr,
+              ctx->tc,
+              ctx->gatp,
+              iommu_sv_mode(get_field(ctx->gatp, RISCV_IOMMU_ATP_MODE_FIELD),
+                            true),
+              ctx->satp,
+              iommu_sv_mode(get_field(ctx->satp, RISCV_IOMMU_ATP_MODE_FIELD),
+                            false),
+              ctx->ta, ctx->msiptp,
+              ctx->msi_addr_mask, ctx->msi_addr_pattern,
+              !!(ctx->tc & RISCV_IOMMU_DC_TC_V));
 
     if (!(ctx->tc & RISCV_IOMMU_DC_TC_V)) {
         return RISCV_IOMMU_FQ_CAUSE_DDT_INVALID;
@@ -1173,6 +1549,9 @@ static int riscv_iommu_ctx_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx)
         return RISCV_IOMMU_FQ_CAUSE_PDT_MISCONFIGURED;
     }
 
+    trace_riscv_iommu_pdt_walk_start(ctx->devid, ctx->process_id);
+    IOMMU_LOG("[PDT  ] pid=0x%04x  base=0x%016"PRIx64"  pdtv=1\n",
+              ctx->process_id, addr);
     for (depth = mode - RISCV_IOMMU_DC_FSC_PDTP_MODE_PD8; depth-- > 0; ) {
         riscv_iommu_hpm_incr_ctr(s, ctx, RISCV_IOMMU_HPMEVENT_PD_WALK);
 
@@ -1185,6 +1564,16 @@ static int riscv_iommu_ctx_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx)
         if (pdt_memory_read(s, ctx, addr, &de, sizeof(de),
                             MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
             return RISCV_IOMMU_FQ_CAUSE_PDT_LOAD_FAULT;
+        }
+        trace_riscv_iommu_pdt_walk_level(depth, addr, de);
+        {
+            char fl[5];
+            IOMMU_LOG("[PDT  ]   non-leaf  depth=%d"
+                      "  pdte@0x%016"PRIx64"  pdte=0x%016"PRIx64
+                      "  %s  next=0x%016"PRIx64"\n",
+                      depth, addr, de,
+                      iommu_dir_flags(de, RISCV_IOMMU_PDTE_VALID, fl),
+                      (uint64_t)PPN_PHYS(get_field(de, RISCV_IOMMU_PDTE_PPN)));
         }
         le64_to_cpus(&de);
         if (!(de & RISCV_IOMMU_PDTE_VALID)) {
@@ -1205,6 +1594,16 @@ static int riscv_iommu_ctx_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx)
     /* Use FSC and TA from process directory entry. */
     ctx->ta = le64_to_cpu(dc.ta);
     ctx->satp = le64_to_cpu(dc.fsc);
+
+    trace_riscv_iommu_pdt_walk_pc(ctx->ta, ctx->satp);
+    IOMMU_LOG("[PDT  ]   PC  @0x%016"PRIx64"\n"
+              "[PDT  ]       ta  =0x%016"PRIx64"  valid=%d\n"
+              "[PDT  ]       fsc =0x%016"PRIx64"  (%s)\n",
+              addr,
+              ctx->ta, !!(ctx->ta & RISCV_IOMMU_PC_TA_V),
+              ctx->satp,
+              iommu_sv_mode(get_field(ctx->satp, RISCV_IOMMU_ATP_MODE_FIELD),
+                            false));
 
     if (!(ctx->ta & RISCV_IOMMU_PC_TA_V)) {
         return RISCV_IOMMU_FQ_CAUSE_PDT_INVALID;
@@ -1241,9 +1640,26 @@ static void riscv_iommu_ctx_inval_devid_procid(gpointer key, gpointer value,
 {
     RISCVIOMMUContext *ctx = (RISCVIOMMUContext *) value;
     RISCVIOMMUContext *arg = (RISCVIOMMUContext *) data;
+    IOMMU_LOG("[INVAL] CTX dev+pid  check:"
+              "  stored-dev=%02x:%02x.%x vs target-dev=%02x:%02x.%x"
+              "  stored-pid=0x%04x vs target-pid=0x%04x  TC.V=%d  %s\n",
+              PCI_BUS_NUM(ctx->devid), PCI_SLOT(ctx->devid), PCI_FUNC(ctx->devid),
+              PCI_BUS_NUM(arg->devid), PCI_SLOT(arg->devid), PCI_FUNC(arg->devid),
+              ctx->process_id, arg->process_id,
+              !!(ctx->tc & RISCV_IOMMU_DC_TC_V),
+              (ctx->tc & RISCV_IOMMU_DC_TC_V &&
+               ctx->devid == arg->devid &&
+               ctx->process_id == arg->process_id) ? "MATCH" : "skip");
     if (ctx->tc & RISCV_IOMMU_DC_TC_V &&
         ctx->devid == arg->devid &&
         ctx->process_id == arg->process_id) {
+        IOMMU_LOG("[INVAL] CTX dev+pid"
+                  "  dev=%02x:%02x.%x  pid=0x%04x"
+                  "  tc=0x%016"PRIx64"  gatp=0x%016"PRIx64
+                  "  satp=0x%016"PRIx64"  ta=0x%016"PRIx64"\n",
+                  PCI_BUS_NUM(ctx->devid), PCI_SLOT(ctx->devid),
+                  PCI_FUNC(ctx->devid), ctx->process_id,
+                  ctx->tc, ctx->gatp, ctx->satp, ctx->ta);
         ctx->tc &= ~RISCV_IOMMU_DC_TC_V;
     }
 }
@@ -1253,8 +1669,23 @@ static void riscv_iommu_ctx_inval_devid(gpointer key, gpointer value,
 {
     RISCVIOMMUContext *ctx = (RISCVIOMMUContext *) value;
     RISCVIOMMUContext *arg = (RISCVIOMMUContext *) data;
+    IOMMU_LOG("[INVAL] CTX dev  check:"
+              "  stored-dev=%02x:%02x.%x vs target-dev=%02x:%02x.%x"
+              "  TC.V=%d  %s\n",
+              PCI_BUS_NUM(ctx->devid), PCI_SLOT(ctx->devid), PCI_FUNC(ctx->devid),
+              PCI_BUS_NUM(arg->devid), PCI_SLOT(arg->devid), PCI_FUNC(arg->devid),
+              !!(ctx->tc & RISCV_IOMMU_DC_TC_V),
+              (ctx->tc & RISCV_IOMMU_DC_TC_V && ctx->devid == arg->devid)
+                  ? "MATCH" : "skip");
     if (ctx->tc & RISCV_IOMMU_DC_TC_V &&
         ctx->devid == arg->devid) {
+        IOMMU_LOG("[INVAL] CTX dev"
+                  "  dev=%02x:%02x.%x  pid=0x%04x"
+                  "  tc=0x%016"PRIx64"  gatp=0x%016"PRIx64
+                  "  satp=0x%016"PRIx64"  ta=0x%016"PRIx64"\n",
+                  PCI_BUS_NUM(ctx->devid), PCI_SLOT(ctx->devid),
+                  PCI_FUNC(ctx->devid), ctx->process_id,
+                  ctx->tc, ctx->gatp, ctx->satp, ctx->ta);
         ctx->tc &= ~RISCV_IOMMU_DC_TC_V;
     }
 }
@@ -1263,7 +1694,20 @@ static void riscv_iommu_ctx_inval_all(gpointer key, gpointer value,
                                       gpointer data)
 {
     RISCVIOMMUContext *ctx = (RISCVIOMMUContext *) value;
+    IOMMU_LOG("[INVAL] CTX all  check:"
+              "  dev=%02x:%02x.%x  pid=0x%04x  TC.V=%d  %s\n",
+              PCI_BUS_NUM(ctx->devid), PCI_SLOT(ctx->devid), PCI_FUNC(ctx->devid),
+              ctx->process_id,
+              !!(ctx->tc & RISCV_IOMMU_DC_TC_V),
+              (ctx->tc & RISCV_IOMMU_DC_TC_V) ? "MATCH" : "skip(V=0)");
     if (ctx->tc & RISCV_IOMMU_DC_TC_V) {
+        IOMMU_LOG("[INVAL] CTX all"
+                  "  dev=%02x:%02x.%x  pid=0x%04x"
+                  "  tc=0x%016"PRIx64"  gatp=0x%016"PRIx64
+                  "  satp=0x%016"PRIx64"  ta=0x%016"PRIx64"\n",
+                  PCI_BUS_NUM(ctx->devid), PCI_SLOT(ctx->devid),
+                  PCI_FUNC(ctx->devid), ctx->process_id,
+                  ctx->tc, ctx->gatp, ctx->satp, ctx->ta);
         ctx->tc &= ~RISCV_IOMMU_DC_TC_V;
     }
 }
@@ -1301,10 +1745,19 @@ static RISCVIOMMUContext *riscv_iommu_ctx(RISCVIOMMUState *s,
         ctx = g_hash_table_lookup(ctx_cache, &key);
 
         if (ctx && (ctx->tc & RISCV_IOMMU_DC_TC_V)) {
+            trace_riscv_iommu_ctx_cache_hit(devid, process_id);
+            IOMMU_LOG("[CTX  ] cache-hit  dev=%02x:%02x.%x  pid=0x%04x\n",
+                      PCI_BUS_NUM(devid), PCI_SLOT(devid), PCI_FUNC(devid),
+                      process_id);
             *ref = ctx_cache;
             return ctx;
         }
     }
+
+    trace_riscv_iommu_ctx_cache_miss(devid, process_id);
+    IOMMU_LOG("[CTX  ] cache-miss  dev=%02x:%02x.%x  pid=0x%04x → DDT walk\n",
+              PCI_BUS_NUM(devid), PCI_SLOT(devid), PCI_FUNC(devid),
+              process_id);
 
     ctx = g_new0(RISCVIOMMUContext, 1);
     ctx->devid = devid;
@@ -1320,6 +1773,7 @@ static RISCVIOMMUContext *riscv_iommu_ctx(RISCVIOMMUState *s,
             g_hash_table_ref(ctx_cache);
             g_hash_table_unref(qatomic_xchg(&s->ctx_cache, ctx_cache));
         }
+        trace_riscv_iommu_ctx_cache_update(devid, process_id);
         g_hash_table_add(ctx_cache, ctx);
         *ref = ctx_cache;
         return ctx;
@@ -1402,7 +1856,19 @@ void riscv_iommu_iot_inval_all(gpointer key, gpointer value, gpointer data)
 {
     RISCVIOMMUEntry *iot = (RISCVIOMMUEntry *) value;
     RISCVIOMMUEntry *arg = (RISCVIOMMUEntry *) data;
+    IOMMU_LOG("[INVAL] IOT all  check:"
+              "  stored-tag=%s  target-tag=%s  %s\n",
+              iommu_transtag_str(iot->tag), iommu_transtag_str(arg->tag),
+              iot->tag == arg->tag ? "MATCH" : "skip");
     if (iot->tag == arg->tag) {
+        IOMMU_LOG("[INVAL] IOT all"
+                  "  tag=%s  iova=0x%016"PRIx64"  gscid=0x%04x  pscid=0x%05x"
+                  "  spa=0x%016"PRIx64"  perm=[%s]\n",
+                  iommu_transtag_str(iot->tag),
+                  (uint64_t)PPN_PHYS(iot->iova),
+                  (uint32_t)iot->gscid, (uint32_t)iot->pscid,
+                  (uint64_t)PPN_PHYS(iot->phys),
+                  iommu_perm_str(iot->perm));
         iot->perm = IOMMU_NONE;
     }
 }
@@ -1413,8 +1879,22 @@ void riscv_iommu_iot_inval_pscid(gpointer key, gpointer value, gpointer data)
 {
     RISCVIOMMUEntry *iot = (RISCVIOMMUEntry *) value;
     RISCVIOMMUEntry *arg = (RISCVIOMMUEntry *) data;
+    IOMMU_LOG("[INVAL] IOT pscid  check:"
+              "  stored-tag=%s vs target-tag=%s"
+              "  stored-pscid=0x%05x vs target-pscid=0x%05x  %s\n",
+              iommu_transtag_str(iot->tag), iommu_transtag_str(arg->tag),
+              (uint32_t)iot->pscid, (uint32_t)arg->pscid,
+              (iot->tag == arg->tag && iot->pscid == arg->pscid) ? "MATCH" : "skip");
     if (iot->tag == arg->tag &&
         iot->pscid == arg->pscid) {
+        IOMMU_LOG("[INVAL] IOT pscid"
+                  "  tag=%s  iova=0x%016"PRIx64"  gscid=0x%04x  pscid=0x%05x"
+                  "  spa=0x%016"PRIx64"  perm=[%s]\n",
+                  iommu_transtag_str(iot->tag),
+                  (uint64_t)PPN_PHYS(iot->iova),
+                  (uint32_t)iot->gscid, (uint32_t)iot->pscid,
+                  (uint64_t)PPN_PHYS(iot->phys),
+                  iommu_perm_str(iot->perm));
         iot->perm = IOMMU_NONE;
     }
 }
@@ -1425,8 +1905,22 @@ void riscv_iommu_iot_inval_iova(gpointer key, gpointer value, gpointer data)
 {
     RISCVIOMMUEntry *iot = (RISCVIOMMUEntry *) value;
     RISCVIOMMUEntry *arg = (RISCVIOMMUEntry *) data;
+    IOMMU_LOG("[INVAL] IOT iova  check:"
+              "  stored-tag=%s vs target-tag=%s"
+              "  stored-iova=0x%016"PRIx64" vs target-iova=0x%016"PRIx64"  %s\n",
+              iommu_transtag_str(iot->tag), iommu_transtag_str(arg->tag),
+              (uint64_t)PPN_PHYS(iot->iova), (uint64_t)PPN_PHYS(arg->iova),
+              (iot->tag == arg->tag && iot->iova == arg->iova) ? "MATCH" : "skip");
     if (iot->tag == arg->tag &&
         iot->iova == arg->iova) {
+        IOMMU_LOG("[INVAL] IOT iova"
+                  "  tag=%s  iova=0x%016"PRIx64"  gscid=0x%04x  pscid=0x%05x"
+                  "  spa=0x%016"PRIx64"  perm=[%s]\n",
+                  iommu_transtag_str(iot->tag),
+                  (uint64_t)PPN_PHYS(iot->iova),
+                  (uint32_t)iot->gscid, (uint32_t)iot->pscid,
+                  (uint64_t)PPN_PHYS(iot->phys),
+                  iommu_perm_str(iot->perm));
         iot->perm = IOMMU_NONE;
     }
 }
@@ -1437,9 +1931,26 @@ static void riscv_iommu_iot_inval_pscid_iova(gpointer key, gpointer value,
 {
     RISCVIOMMUEntry *iot = (RISCVIOMMUEntry *) value;
     RISCVIOMMUEntry *arg = (RISCVIOMMUEntry *) data;
+    IOMMU_LOG("[INVAL] IOT pscid+iova  check:"
+              "  stored-tag=%s vs target-tag=%s"
+              "  stored-pscid=0x%05x vs target-pscid=0x%05x"
+              "  stored-iova=0x%016"PRIx64" vs target-iova=0x%016"PRIx64"  %s\n",
+              iommu_transtag_str(iot->tag), iommu_transtag_str(arg->tag),
+              (uint32_t)iot->pscid, (uint32_t)arg->pscid,
+              (uint64_t)PPN_PHYS(iot->iova), (uint64_t)PPN_PHYS(arg->iova),
+              (iot->tag == arg->tag && iot->pscid == arg->pscid &&
+               iot->iova == arg->iova) ? "MATCH" : "skip");
     if (iot->tag == arg->tag &&
         iot->pscid == arg->pscid &&
         iot->iova == arg->iova) {
+        IOMMU_LOG("[INVAL] IOT pscid+iova"
+                  "  tag=%s  iova=0x%016"PRIx64"  gscid=0x%04x  pscid=0x%05x"
+                  "  spa=0x%016"PRIx64"  perm=[%s]\n",
+                  iommu_transtag_str(iot->tag),
+                  (uint64_t)PPN_PHYS(iot->iova),
+                  (uint32_t)iot->gscid, (uint32_t)iot->pscid,
+                  (uint64_t)PPN_PHYS(iot->phys),
+                  iommu_perm_str(iot->perm));
         iot->perm = IOMMU_NONE;
     }
 }
@@ -1451,8 +1962,22 @@ void riscv_iommu_iot_inval_gscid(gpointer key, gpointer value, gpointer data)
 {
     RISCVIOMMUEntry *iot = (RISCVIOMMUEntry *) value;
     RISCVIOMMUEntry *arg = (RISCVIOMMUEntry *) data;
+    IOMMU_LOG("[INVAL] IOT gscid  check:"
+              "  stored-tag=%s vs target-tag=%s"
+              "  stored-gscid=0x%04x vs target-gscid=0x%04x  %s\n",
+              iommu_transtag_str(iot->tag), iommu_transtag_str(arg->tag),
+              (uint32_t)iot->gscid, (uint32_t)arg->gscid,
+              (iot->tag == arg->tag && iot->gscid == arg->gscid) ? "MATCH" : "skip");
     if (iot->tag == arg->tag &&
         iot->gscid == arg->gscid) {
+        IOMMU_LOG("[INVAL] IOT gscid"
+                  "  tag=%s  iova=0x%016"PRIx64"  gscid=0x%04x  pscid=0x%05x"
+                  "  spa=0x%016"PRIx64"  perm=[%s]\n",
+                  iommu_transtag_str(iot->tag),
+                  (uint64_t)PPN_PHYS(iot->iova),
+                  (uint32_t)iot->gscid, (uint32_t)iot->pscid,
+                  (uint64_t)PPN_PHYS(iot->phys),
+                  iommu_perm_str(iot->perm));
         iot->perm = IOMMU_NONE;
     }
 }
@@ -1463,9 +1988,26 @@ static void riscv_iommu_iot_inval_gscid_pscid(gpointer key, gpointer value,
 {
     RISCVIOMMUEntry *iot = (RISCVIOMMUEntry *) value;
     RISCVIOMMUEntry *arg = (RISCVIOMMUEntry *) data;
+    IOMMU_LOG("[INVAL] IOT gscid+pscid  check:"
+              "  stored-tag=%s vs target-tag=%s"
+              "  stored-gscid=0x%04x vs target-gscid=0x%04x"
+              "  stored-pscid=0x%05x vs target-pscid=0x%05x  %s\n",
+              iommu_transtag_str(iot->tag), iommu_transtag_str(arg->tag),
+              (uint32_t)iot->gscid, (uint32_t)arg->gscid,
+              (uint32_t)iot->pscid, (uint32_t)arg->pscid,
+              (iot->tag == arg->tag && iot->gscid == arg->gscid &&
+               iot->pscid == arg->pscid) ? "MATCH" : "skip");
     if (iot->tag == arg->tag &&
         iot->gscid == arg->gscid &&
         iot->pscid == arg->pscid) {
+        IOMMU_LOG("[INVAL] IOT gscid+pscid"
+                  "  tag=%s  iova=0x%016"PRIx64"  gscid=0x%04x  pscid=0x%05x"
+                  "  spa=0x%016"PRIx64"  perm=[%s]\n",
+                  iommu_transtag_str(iot->tag),
+                  (uint64_t)PPN_PHYS(iot->iova),
+                  (uint32_t)iot->gscid, (uint32_t)iot->pscid,
+                  (uint64_t)PPN_PHYS(iot->phys),
+                  iommu_perm_str(iot->perm));
         iot->perm = IOMMU_NONE;
     }
 }
@@ -1477,9 +2019,26 @@ static void riscv_iommu_iot_inval_gscid_iova(gpointer key, gpointer value,
 {
     RISCVIOMMUEntry *iot = (RISCVIOMMUEntry *) value;
     RISCVIOMMUEntry *arg = (RISCVIOMMUEntry *) data;
+    IOMMU_LOG("[INVAL] IOT gscid+iova  check:"
+              "  stored-tag=%s vs target-tag=%s"
+              "  stored-gscid=0x%04x vs target-gscid=0x%04x"
+              "  stored-iova=0x%016"PRIx64" vs target-iova=0x%016"PRIx64"  %s\n",
+              iommu_transtag_str(iot->tag), iommu_transtag_str(arg->tag),
+              (uint32_t)iot->gscid, (uint32_t)arg->gscid,
+              (uint64_t)PPN_PHYS(iot->iova), (uint64_t)PPN_PHYS(arg->iova),
+              (iot->tag == arg->tag && iot->gscid == arg->gscid &&
+               iot->iova == arg->iova) ? "MATCH" : "skip");
     if (iot->tag == arg->tag &&
         iot->gscid == arg->gscid &&
         iot->iova == arg->iova) {
+        IOMMU_LOG("[INVAL] IOT gscid+iova"
+                  "  tag=%s  iova=0x%016"PRIx64"  gscid=0x%04x  pscid=0x%05x"
+                  "  spa=0x%016"PRIx64"  perm=[%s]\n",
+                  iommu_transtag_str(iot->tag),
+                  (uint64_t)PPN_PHYS(iot->iova),
+                  (uint32_t)iot->gscid, (uint32_t)iot->pscid,
+                  (uint64_t)PPN_PHYS(iot->phys),
+                  iommu_perm_str(iot->perm));
         iot->perm = IOMMU_NONE;
     }
 }
@@ -1490,10 +2049,29 @@ static void riscv_iommu_iot_inval_gscid_pscid_iova(gpointer key, gpointer value,
 {
     RISCVIOMMUEntry *iot = (RISCVIOMMUEntry *) value;
     RISCVIOMMUEntry *arg = (RISCVIOMMUEntry *) data;
+    IOMMU_LOG("[INVAL] IOT gscid+pscid+iova  check:"
+              "  stored-tag=%s vs target-tag=%s"
+              "  stored-gscid=0x%04x vs target-gscid=0x%04x"
+              "  stored-pscid=0x%05x vs target-pscid=0x%05x"
+              "  stored-iova=0x%016"PRIx64" vs target-iova=0x%016"PRIx64"  %s\n",
+              iommu_transtag_str(iot->tag), iommu_transtag_str(arg->tag),
+              (uint32_t)iot->gscid, (uint32_t)arg->gscid,
+              (uint32_t)iot->pscid, (uint32_t)arg->pscid,
+              (uint64_t)PPN_PHYS(iot->iova), (uint64_t)PPN_PHYS(arg->iova),
+              (iot->tag == arg->tag && iot->gscid == arg->gscid &&
+               iot->pscid == arg->pscid && iot->iova == arg->iova) ? "MATCH" : "skip");
     if (iot->tag == arg->tag &&
         iot->gscid == arg->gscid &&
         iot->pscid == arg->pscid &&
         iot->iova == arg->iova) {
+        IOMMU_LOG("[INVAL] IOT gscid+pscid+iova"
+                  "  tag=%s  iova=0x%016"PRIx64"  gscid=0x%04x  pscid=0x%05x"
+                  "  spa=0x%016"PRIx64"  perm=[%s]\n",
+                  iommu_transtag_str(iot->tag),
+                  (uint64_t)PPN_PHYS(iot->iova),
+                  (uint32_t)iot->gscid, (uint32_t)iot->pscid,
+                  (uint64_t)PPN_PHYS(iot->phys),
+                  iommu_perm_str(iot->perm));
         iot->perm = IOMMU_NONE;
     }
 }
@@ -1540,6 +2118,10 @@ static void riscv_iommu_iot_inval(RISCVIOMMUState *s, GHFunc func,
     };
 
     iot_cache = g_hash_table_ref(s->iot_cache);
+    IOMMU_LOG("[INVAL] IOT sweep  target-tag=%s  gscid=0x%04x  pscid=0x%05x"
+              "  iova=0x%016"PRIx64"  cache-size=%u\n",
+              iommu_transtag_str(transtag), gscid, pscid,
+              (uint64_t)iova, g_hash_table_size(iot_cache));
     g_hash_table_foreach(iot_cache, func, &key);
     g_hash_table_unref(iot_cache);
 }
@@ -1558,6 +2140,28 @@ static RISCVIOMMUTransTag riscv_iommu_get_transtag(RISCVIOMMUContext *ctx)
     }
 }
 
+/*
+ * True for "page not present / not accessible" causes produced by the
+ * page-table walk. For an ATS query these are reported back to the device
+ * as a no-access translation completion (RW=0) rather than a Fault Queue
+ * record; the device then uses PRI. Structural causes (DDT/PDT invalid,
+ * DMA disabled, TTYPE blocked, >= 256) are NOT in this set and still fault.
+ */
+static bool riscv_iommu_cause_is_page_fault(int cause)
+{
+    switch (cause) {
+    case RISCV_IOMMU_FQ_CAUSE_RD_FAULT:
+    case RISCV_IOMMU_FQ_CAUSE_WR_FAULT:
+    case RISCV_IOMMU_FQ_CAUSE_RD_FAULT_S:
+    case RISCV_IOMMU_FQ_CAUSE_WR_FAULT_S:
+    case RISCV_IOMMU_FQ_CAUSE_RD_FAULT_VS:
+    case RISCV_IOMMU_FQ_CAUSE_WR_FAULT_VS:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static int riscv_iommu_translate(RISCVIOMMUState *s, RISCVIOMMUContext *ctx,
     IOMMUTLBEntry *iotlb, bool enable_cache)
 {
@@ -1568,6 +2172,7 @@ static int riscv_iommu_translate(RISCVIOMMUState *s, RISCVIOMMUContext *ctx,
     bool enable_pri;
     GHashTable *iot_cache;
     int fault;
+    const bool is_ats_query = (iotlb->perm == IOMMU_NONE);
 
     riscv_iommu_hpm_incr_ctr(s, ctx, RISCV_IOMMU_HPMEVENT_URQ);
 
@@ -1593,6 +2198,14 @@ static int riscv_iommu_translate(RISCVIOMMUState *s, RISCVIOMMUContext *ctx,
     iot = riscv_iommu_iot_lookup(ctx, iot_cache, iotlb->iova, transtag);
     perm = iot ? iot->perm : IOMMU_NONE;
     if (perm != IOMMU_NONE) {
+        trace_riscv_iommu_iot_cache_hit(iotlb->iova, PPN_PHYS(iot->phys),
+                                        iot->gscid, iot->pscid);
+        IOMMU_LOG("[IOT  ] cache-hit"
+                  "  iova=0x%016"PRIx64" → spa=0x%016"PRIx64
+                  "  gscid=0x%04x  pscid=0x%05x  perm=[%s]\n",
+                  iotlb->iova, (uint64_t)PPN_PHYS(iot->phys),
+                  (uint32_t)iot->gscid, (uint32_t)iot->pscid,
+                  iommu_perm_str(perm));
         iotlb->translated_addr = PPN_PHYS(iot->phys);
         iotlb->addr_mask = ~TARGET_PAGE_MASK;
         iotlb->perm = perm;
@@ -1600,6 +2213,9 @@ static int riscv_iommu_translate(RISCVIOMMUState *s, RISCVIOMMUContext *ctx,
         goto done;
     }
 
+    trace_riscv_iommu_iot_cache_miss(iotlb->iova);
+    IOMMU_LOG("[IOT  ] cache-miss  iova=0x%016"PRIx64" → page-walk\n",
+              iotlb->iova);
     riscv_iommu_hpm_incr_ctr(s, ctx, RISCV_IOMMU_HPMEVENT_TLB_MISS);
 
     /* Translate using device directory / page table information. */
@@ -1624,6 +2240,13 @@ static int riscv_iommu_translate(RISCVIOMMUState *s, RISCVIOMMUContext *ctx,
         iot->pscid = get_field(ctx->ta, RISCV_IOMMU_DC_TA_PSCID);
         iot->perm = iotlb->perm;
         iot->tag = transtag;
+        trace_riscv_iommu_iot_cache_update(iotlb->iova, iotlb->translated_addr,
+                                           iot->gscid, iot->pscid);
+        IOMMU_LOG("[IOT  ] cache-fill"
+                  "  iova=0x%016"PRIx64" → spa=0x%016"PRIx64
+                  "  gscid=0x%04x  pscid=0x%05x  perm=[%s]\n",
+                  iotlb->iova, iotlb->translated_addr,
+                  iot->gscid, iot->pscid, iommu_perm_str(iotlb->perm));
         riscv_iommu_iot_update(s, iot_cache, iot);
     }
 
@@ -1646,7 +2269,25 @@ done:
     if (fault) {
         unsigned ttype = RISCV_IOMMU_FQ_TTYPE_PCIE_ATS_REQ;
 
-        if (iotlb->perm & IOMMU_RW) {
+        /*
+         * ATS query that page-faulted: return a no-access translation
+         * completion (perm = NONE) without a Fault Queue record. The device
+         * uses PRI to fault the page in and retries. Structural causes fall
+         * through to a normal fault + FQ record.
+         */
+        if (is_ats_query && riscv_iommu_cause_is_page_fault(fault)) {
+            iotlb->translated_addr = iotlb->iova;
+            iotlb->addr_mask = ~TARGET_PAGE_MASK;
+            iotlb->perm = IOMMU_NONE;
+            IOMMU_LOG("[RESULT] #ATS no-access (cause=%u %s) iova=0x%016"PRIx64
+                      " → device PRI\n",
+                      (unsigned)fault, iommu_cause_name(fault), iotlb->iova);
+            return 0;
+        }
+
+        if (ctx->exec_req) {
+            ttype = RISCV_IOMMU_FQ_TTYPE_UADDR_INST_FETCH;
+        } else if (iotlb->perm & IOMMU_RW) {
             ttype = RISCV_IOMMU_FQ_TTYPE_UADDR_WR;
         } else if (iotlb->perm & IOMMU_RO) {
             ttype = RISCV_IOMMU_FQ_TTYPE_UADDR_RD;
@@ -1818,6 +2459,15 @@ static void riscv_iommu_process_cq_tail(RISCVIOMMUState *s)
         switch (cmd_opcode) {
         case RISCV_IOMMU_CMD(RISCV_IOMMU_CMD_IOFENCE_FUNC_C,
                              RISCV_IOMMU_CMD_IOFENCE_OPCODE):
+            trace_riscv_iommu_cmd_iofence(
+                !!(cmd.dword0 & RISCV_IOMMU_CMD_IOFENCE_AV),
+                (uint64_t)cmd.dword1 << 2,
+                get_field(cmd.dword0, RISCV_IOMMU_CMD_IOFENCE_DATA));
+            IOMMU_LOG("[CQ   ] IOFENCE  av=%d  addr=0x%016"PRIx64
+                      "  data=0x%"PRIx64"\n",
+                      !!(cmd.dword0 & RISCV_IOMMU_CMD_IOFENCE_AV),
+                      (uint64_t)cmd.dword1 << 2,
+                      (uint64_t)get_field(cmd.dword0, RISCV_IOMMU_CMD_IOFENCE_DATA));
             res = riscv_iommu_iofence(s,
                 cmd.dword0 & RISCV_IOMMU_CMD_IOFENCE_AV, cmd.dword1 << 2,
                 get_field(cmd.dword0, RISCV_IOMMU_CMD_IOFENCE_DATA));
@@ -1846,6 +2496,10 @@ static void riscv_iommu_process_cq_tail(RISCVIOMMUState *s)
                 goto cmd_ill;
             }
 
+            trace_riscv_iommu_cmd_iotinval_gvma(gv, av, gscid, iova);
+            IOMMU_LOG("[CQ   ] IOTINVAL.GVMA  gv=%d  av=%d"
+                      "  gscid=0x%x  iova=0x%016"PRIx64"\n",
+                      gv, av, gscid, (uint64_t)iova);
             func = riscv_iommu_iot_inval_all;
 
             if (gv) {
@@ -1874,6 +2528,11 @@ static void riscv_iommu_process_cq_tail(RISCVIOMMUState *s)
             hwaddr iova = (cmd.dword1 << 2) & TARGET_PAGE_MASK;
             RISCVIOMMUTransTag transtag;
 
+            trace_riscv_iommu_cmd_iotinval_vma(gv, av, pscv, gscid, pscid,
+                                               iova);
+            IOMMU_LOG("[CQ   ] IOTINVAL.VMA  gv=%d  av=%d  pscv=%d"
+                      "  gscid=0x%x  pscid=0x%x  iova=0x%016"PRIx64"\n",
+                      gv, av, pscv, gscid, pscid, (uint64_t)iova);
             if (gv) {
                 transtag = RISCV_IOMMU_TRANS_TAG_VN;
                 if (pscv) {
@@ -1900,29 +2559,39 @@ static void riscv_iommu_process_cq_tail(RISCVIOMMUState *s)
 
         case RISCV_IOMMU_CMD(RISCV_IOMMU_CMD_IODIR_FUNC_INVAL_DDT,
                              RISCV_IOMMU_CMD_IODIR_OPCODE):
-            if (!(cmd.dword0 & RISCV_IOMMU_CMD_IODIR_DV)) {
+        {
+            bool dv = !!(cmd.dword0 & RISCV_IOMMU_CMD_IODIR_DV);
+            uint32_t did = get_field(cmd.dword0, RISCV_IOMMU_CMD_IODIR_DID);
+            trace_riscv_iommu_cmd_iodir_inval_ddt(dv, did);
+            IOMMU_LOG("[CQ   ] IODIR.INVAL_DDT  dv=%d  did=0x%x\n", dv, did);
+            if (!dv) {
                 /* invalidate all device context cache mappings */
                 func = riscv_iommu_ctx_inval_all;
             } else {
                 /* invalidate all device context matching DID */
                 func = riscv_iommu_ctx_inval_devid;
             }
-            riscv_iommu_ctx_inval(s, func,
-                get_field(cmd.dword0, RISCV_IOMMU_CMD_IODIR_DID), 0);
+            riscv_iommu_ctx_inval(s, func, did, 0);
             break;
+        }
 
         case RISCV_IOMMU_CMD(RISCV_IOMMU_CMD_IODIR_FUNC_INVAL_PDT,
                              RISCV_IOMMU_CMD_IODIR_OPCODE):
+        {
+            uint32_t did = get_field(cmd.dword0, RISCV_IOMMU_CMD_IODIR_DID);
+            uint32_t pid = get_field(cmd.dword0, RISCV_IOMMU_CMD_IODIR_PID);
             if (!(cmd.dword0 & RISCV_IOMMU_CMD_IODIR_DV)) {
                 /* illegal command arguments IODIR_PDT & DV == 0 */
                 goto cmd_ill;
             } else {
                 func = riscv_iommu_ctx_inval_devid_procid;
             }
-            riscv_iommu_ctx_inval(s, func,
-                get_field(cmd.dword0, RISCV_IOMMU_CMD_IODIR_DID),
-                get_field(cmd.dword0, RISCV_IOMMU_CMD_IODIR_PID));
+            trace_riscv_iommu_cmd_iodir_inval_pdt(did, pid);
+            IOMMU_LOG("[CQ   ] IODIR.INVAL_PDT  did=0x%x  pid=0x%x\n",
+                      did, pid);
+            riscv_iommu_ctx_inval(s, func, did, pid);
             break;
+        }
 
         /* ATS commands */
         case RISCV_IOMMU_CMD(RISCV_IOMMU_CMD_ATS_FUNC_INVAL,
@@ -1945,6 +2614,8 @@ static void riscv_iommu_process_cq_tail(RISCVIOMMUState *s)
 
         default:
         cmd_ill:
+            trace_riscv_iommu_cmd_illegal(cmd_opcode);
+            IOMMU_LOG("[CQ   ] ILLEGAL  opcode=0x%016"PRIx64"\n", cmd_opcode);
             /* Invalid instruction, do not advance instruction index. */
             riscv_iommu_reg_mod32(s, RISCV_IOMMU_REG_CQCSR,
                 RISCV_IOMMU_CQCSR_CMD_ILL, 0);
@@ -2453,9 +3124,8 @@ static void riscv_iommu_instance_init(Object *obj)
     /* Enable translation debug interface */
     s->cap = RISCV_IOMMU_CAP_DBG;
 
-    /* TODO: method to report supported PID bits */
-    s->pid_bits = 8; /* restricted to size of MemTxAttrs.pid */
-    s->cap |= RISCV_IOMMU_CAP_PD8;
+    s->pid_bits = 23; /* 20-bit PASID + 3 flag bits (exec, priv, addr_type) */
+    s->cap |= RISCV_IOMMU_CAP_PD8 | RISCV_IOMMU_CAP_PD17 | RISCV_IOMMU_CAP_PD20;
 
     /* register storage */
     s->regs_rw = g_new0(uint8_t, RISCV_IOMMU_REG_SIZE);
@@ -2703,6 +3373,8 @@ static IOMMUTLBEntry riscv_iommu_memory_region_translate(
     RISCVIOMMUSpace *as = container_of(iommu_mr, RISCVIOMMUSpace, iova_mr);
     RISCVIOMMUContext *ctx;
     void *ref;
+    int fault;
+    unsigned process_id = (unsigned)(iommu_idx & IOMMU_IDX_PASID_MASK);
     IOMMUTLBEntry iotlb = {
         .iova = addr,
         .target_as = as->iommu->target_as,
@@ -2710,15 +3382,68 @@ static IOMMUTLBEntry riscv_iommu_memory_region_translate(
         .perm = flag,
     };
 
-    ctx = riscv_iommu_ctx(as->iommu, as->devid, iommu_idx, &ref);
+    uint64_t tx = qatomic_fetch_inc(&iommu_log_seq);
+    IOMMU_LOG(IOMMU_LOG_SEP
+              "[TRANS] #%-6"PRIu64
+              "  dev=%02x:%02x.%x"
+              "  pid=0x%05x  pidv=%d"
+              "  exec=%d  priv=%d  at=%d"
+              "  iova=0x%016"PRIx64
+              "  perm=[%s]\n",
+              tx,
+              PCI_BUS_NUM(as->devid), PCI_SLOT(as->devid), PCI_FUNC(as->devid),
+              process_id, (process_id != 0),
+              !!(iommu_idx & IOMMU_IDX_EXEC_BIT),
+              !!(iommu_idx & IOMMU_IDX_PRIV_BIT),
+              !!(iommu_idx & IOMMU_IDX_ADDR_TYPE_BIT),
+              addr, iommu_perm_str(flag));
+
+    ctx = riscv_iommu_ctx(as->iommu, as->devid, process_id, &ref);
     if (ctx == NULL) {
         /* Translation disabled or invalid. */
         iotlb.addr_mask = 0;
         iotlb.perm = IOMMU_NONE;
-    } else if (riscv_iommu_translate(as->iommu, ctx, &iotlb, true)) {
-        /* Translation disabled or fault reported. */
-        iotlb.addr_mask = 0;
-        iotlb.perm = IOMMU_NONE;
+        IOMMU_LOG("[RESULT] #%-6"PRIu64"  FAULT (ctx=NULL — DMA disabled or DDT invalid)\n",
+                  tx);
+    } else if (iommu_idx & IOMMU_IDX_ADDR_TYPE_BIT) {
+        /*
+         * Translated request (PCIe AT=10b): the address is already a
+         * device-cached physical address obtained via a prior ATS request.
+         * The IOMMU passes it through (identity) when ATS is enabled for the
+         * device. T2GPA G-stage handling for translated requests is not yet
+         * implemented; identity passthrough only.
+         */
+        if (!(ctx->tc & RISCV_IOMMU_DC_TC_EN_ATS)) {
+            iotlb.addr_mask = 0;
+            iotlb.perm = IOMMU_NONE;
+            IOMMU_LOG("[RESULT] #%-6"PRIu64"  FAULT (translated req, EN_ATS=0)\n",
+                      tx);
+        } else {
+            iotlb.translated_addr = addr;
+            iotlb.addr_mask = ~TARGET_PAGE_MASK;
+            iotlb.perm = IOMMU_RW;
+            IOMMU_LOG("[RESULT] #%-6"PRIu64
+                      "  TRANSLATED(identity) addr=0x%016"PRIx64
+                      "  perm=[RW]\n", tx, addr);
+        }
+    } else {
+        ctx->exec_req = !!(iommu_idx & IOMMU_IDX_EXEC_BIT);
+        ctx->priv_req = !!(iommu_idx & IOMMU_IDX_PRIV_BIT);
+        fault = riscv_iommu_translate(as->iommu, ctx, &iotlb, true);
+        if (fault) {
+            iotlb.addr_mask = 0;
+            iotlb.perm = IOMMU_NONE;
+            IOMMU_LOG("[RESULT] #%-6"PRIu64"  FAULT cause=%u (%s)\n",
+                      tx, (unsigned)fault, iommu_cause_name(fault));
+        } else {
+            IOMMU_LOG("[RESULT] #%-6"PRIu64
+                      "  iova=0x%016"PRIx64
+                      " → spa=0x%016"PRIx64
+                      "  perm=[%s]"
+                      "  mask=0x%"PRIx64"\n",
+                      tx, iotlb.iova, iotlb.translated_addr,
+                      iommu_perm_str(iotlb.perm), iotlb.addr_mask);
+        }
     }
 
     /* Trace all dma translations with original access flags. */
@@ -2801,7 +3526,21 @@ void riscv_iommu_pci_setup_iommu(RISCVIOMMUState *iommu, PCIBus *bus,
 static int riscv_iommu_memory_region_index(IOMMUMemoryRegion *iommu_mr,
     MemTxAttrs attrs)
 {
-    return attrs.unspecified ? RISCV_IOMMU_NOPROCID : (int)attrs.pid;
+    int idx;
+
+    if (attrs.unspecified) {
+        idx = RISCV_IOMMU_NOPROCID;
+    } else {
+        idx = (int)((attrs.pid & IOMMU_IDX_PASID_MASK)
+                    | (attrs.exec_req ? IOMMU_IDX_EXEC_BIT : 0)
+                    | (attrs.priv_req ? IOMMU_IDX_PRIV_BIT : 0));
+    }
+    /* address_type is independent of PASID: a translated request may be
+     * non-PASID (NOPROCID) and must still carry the bypass bit. */
+    if (attrs.address_type) {
+        idx |= IOMMU_IDX_ADDR_TYPE_BIT;
+    }
+    return idx;
 }
 
 static int riscv_iommu_memory_region_index_len(IOMMUMemoryRegion *iommu_mr)
